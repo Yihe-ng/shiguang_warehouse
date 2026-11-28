@@ -3,7 +3,7 @@
  * @date 2026-7-30
  * @author Mccurtain (原始 GDOU 适配)
  * @adapted-by Yihe-ng (阳江校区作息与适配)
- * @version 1.2
+ * @version 1.3
  *
  * @note 教务系统已关闭外网直连，现行入口为学校提供的零信任地址
  *       （https://wfw.gdou.edu.cn/https://jw.gdou.edu.cn/），校内外均可访问。
@@ -13,92 +13,58 @@
 (function () {
 
 /**
- * 节次与周次合并去重函数。
+ * 逐周合并节次与周次，保留学分及阳江特殊作息边界。
  * @param {Array<Object>} courses 原始解析课程数组
  * @returns {Array<Object>} 合并去重后的课程数组
  */
 function mergeAndDistinctCourses(courses) {
-    if (!Array.isArray(courses) || courses.length <= 1) return courses;
-
-    const list = courses.map(course => ({
-        ...course,
-        name: course.name || '',
-        teacher: course.teacher || '',
-        position: course.position || '',
-        weeks: Array.isArray(course.weeks) ? [...course.weeks].sort((a, b) => a - b) : []
-    }));
-
-    // 阶段 1：合并相同课程、星期、周次下的连续节次和重复记录。
-    list.sort((a, b) =>
-        a.name.localeCompare(b.name) ||
-        a.teacher.localeCompare(b.teacher) ||
-        a.position.localeCompare(b.position) ||
-        (a.day || 0) - (b.day || 0) ||
-        a.weeks.join(',').localeCompare(b.weeks.join(',')) ||
-        (a.startSection || 0) - (b.startSection || 0)
-    );
-
-    const sectionMerged = [];
-    let current = list[0];
-
-    for (let i = 1; i < list.length; i++) {
-        const next = list[i];
-        const sameCourseAndWeeks =
-            current.name === next.name &&
-            current.teacher === next.teacher &&
-            current.position === next.position &&
-            current.day === next.day &&
-            current.weeks.join(',') === next.weeks.join(',');
-        const isContinuous = current.endSection + 1 === next.startSection;
-        const isDuplicate = current.startSection === next.startSection &&
-            current.endSection === next.endSection;
-
-        if (sameCourseAndWeeks && isContinuous) {
-            current.endSection = next.endSection;
-        } else if (sameCourseAndWeeks && isDuplicate) {
-            continue;
-        } else {
-            sectionMerged.push(current);
-            current = next;
+    if (!Array.isArray(courses)) return courses;
+    const groups = new Map();
+    for (const course of courses) {
+        // 学分不同的记录分别保留，避免去重时任意选择其中一个值。
+        // 原本跨越特殊时间块的长课保留原有时间表达，避免新增自定义时间。
+        const crossesSpecialBlock = Boolean(course.position) && !course.position.includes('慎思楼') &&
+            course.startSection <= 3 && course.endSection >= 4 &&
+            (course.startSection < 3 || course.endSection > 4);
+        const key = JSON.stringify([course.name || '', course.teacher || '',
+            course.position || '', course.day, course.credit ?? null, crossesSpecialBlock]);
+        if (!groups.has(key)) groups.set(key, { course, weeks: new Map(), crossesSpecialBlock });
+        const group = groups.get(key);
+        for (const week of new Set(course.weeks)) {
+            if (!group.weeks.has(week)) group.weeks.set(week, new Set());
+            for (let section = course.startSection; section <= course.endSection; section++) {
+                group.weeks.get(week).add(section);
+            }
         }
     }
-    sectionMerged.push(current);
-
-    // 阶段 2：合并相同节次下分段返回的周次。
-    sectionMerged.sort((a, b) =>
-        a.name.localeCompare(b.name) ||
-        a.teacher.localeCompare(b.teacher) ||
-        a.position.localeCompare(b.position) ||
-        (a.day || 0) - (b.day || 0) ||
-        (a.startSection || 0) - (b.startSection || 0) ||
-        (a.endSection || 0) - (b.endSection || 0)
-    );
-
     const result = [];
-    let currentCourse = sectionMerged[0];
-
-    for (let i = 1; i < sectionMerged.length; i++) {
-        const nextCourse = sectionMerged[i];
-        const sameCourseAndSection =
-            currentCourse.name === nextCourse.name &&
-            currentCourse.teacher === nextCourse.teacher &&
-            currentCourse.position === nextCourse.position &&
-            currentCourse.day === nextCourse.day &&
-            currentCourse.startSection === nextCourse.startSection &&
-            currentCourse.endSection === nextCourse.endSection;
-
-        if (sameCourseAndSection) {
-            currentCourse.weeks = Array.from(new Set([
-                ...currentCourse.weeks,
-                ...nextCourse.weeks
-            ])).sort((a, b) => a - b);
-        } else {
-            result.push(currentCourse);
-            currentCourse = nextCourse;
+    for (const { course, weeks, crossesSpecialBlock } of groups.values()) {
+        const patterns = new Map();
+        for (const [week, sectionSet] of weeks) {
+            const sections = [...sectionSet].sort((a, b) => a - b);
+            // 完整的非慎思楼 3-4 节单独保留，供特殊作息处理使用。
+            const preserveSpecialBlock = !crossesSpecialBlock && Boolean(course.position) &&
+                !course.position.includes('慎思楼') && sectionSet.has(3) && sectionSet.has(4);
+            let start = sections[0];
+            for (let i = 0; i < sections.length; i++) {
+                const end = sections[i];
+                const boundary = preserveSpecialBlock && (end === 2 || end === 4);
+                if (i === sections.length - 1 || sections[i + 1] !== end + 1 || boundary) {
+                    const signature = JSON.stringify([start, end]);
+                    if (!patterns.has(signature)) {
+                        patterns.set(signature, { ...course, startSection: start,
+                            endSection: end, weeks: [] });
+                    }
+                    patterns.get(signature).weeks.push(week);
+                    start = sections[i + 1];
+                }
+            }
+        }
+        for (const item of patterns.values()) {
+            item.weeks.sort((a, b) => a - b);
+            result.push(item);
         }
     }
-    result.push(currentCourse);
-
     return result;
 }
 
@@ -107,46 +73,25 @@ function mergeAndDistinctCourses(courses) {
  * 兼容格式："1-16周"、"6周"、"第6周"、"1-8周(单)"、"1-10周(双)"、"1-5周,9周"
  */
 function parseWeeks(weekStr) {
-    if (!weekStr) return [];
-
-    const normalizedWeekStr = String(weekStr).replace(/，/g, ',');
-    const weekSets = normalizedWeekStr.split(',');
-    let weeks = [];
-
-    for (const set of weekSets) {
-        const trimmedSet = set.trim();
-
-        const rangeMatch = trimmedSet.match(/(\d+)\s*-\s*(\d+)\s*周?/);
-        const singleMatch = trimmedSet.match(/^(?:第\s*)?(\d+)\s*周?/); // 匹配单个周次，包括调课返回的“第N周”
-
-        let start = 0;
-        let end = 0;
-        let processed = false;
-
-        if (rangeMatch) { // 范围, 如 "1-5周"
-            start = Number(rangeMatch[1]);
-            end = Number(rangeMatch[2]);
-            processed = true;
-        } else if (singleMatch) { // 单个周, 如 "6周"
-            start = end = Number(singleMatch[1]);
-            processed = true;
-        }
-
-        if (processed && start >= 1 && end >= start) {
-            // 确定单双周
-            const isSingle = trimmedSet.includes('(单)');
-            const isDouble = trimmedSet.includes('(双)');
-
-            for (let w = start; w <= end; w++) {
-                if (isSingle && w % 2 === 0) continue; // 单周跳过偶数
-                if (isDouble && w % 2 !== 0) continue; // 双周跳过奇数
-                weeks.push(w);
-            }
+    if (weekStr == null) return [];
+    const normalized = String(weekStr).trim().replace(/^周数\s*[:：]\s*/, '')
+        .replace(/（/g, '(').replace(/）/g, ')');
+    const weeks = new Set();
+    for (const part of normalized.split(/[,，、;；]/)) {
+        if (!part.trim()) continue;
+        const match = part.trim().match(/^(?:第\s*)?(\d+)(?:\s*[-~～至—–]\s*(?:第\s*)?(\d+))?\s*周?\s*(?:\(\s*([单双])(?:周)?\s*\))?$/);
+        // 任一片段无法识别时，不返回看似完整的部分周次。
+        if (!match) return [];
+        const start = Number(match[1]);
+        const end = Number(match[2] || match[1]);
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) return [];
+        for (let week = start; week <= end; week++) {
+            if (match[3] === '单' && week % 2 === 0) continue;
+            if (match[3] === '双' && week % 2 !== 0) continue;
+            weeks.add(week);
         }
     }
-
-    // 去重并排序
-    return [...new Set(weeks)].sort((a, b) => a - b);
+    return [...weeks].sort((a, b) => a - b);
 }
 
 /**
@@ -222,7 +167,7 @@ function parseCredit(value) {
 /**
  * 解析正方 v9 课表查询接口返回的 JSON 数据。
  */
-function parseJsonData(jsonData) {
+function parseJsonData(jsonData, diagnostics = { unplaced: 0, invalid: 0 }) {
     console.log("JS: parseJsonData 正在解析 JSON 数据...");
 
     // 正方 v9 个人课表数据放在 kbList 字段中
@@ -236,12 +181,22 @@ function parseJsonData(jsonData) {
 
     for (const rawCourse of rawCourseList) {
         if (!rawCourse || typeof rawCourse !== 'object') {
+            diagnostics.invalid++;
+            continue;
+        }
+        if (!rawCourse.kcmc || !String(rawCourse.kcmc).trim()) {
+            diagnostics.invalid++;
             continue;
         }
 
-        // 课程名、星期、节次和周次是解析所必需的；教师或教室为空时仍保留课程。
-        if (!rawCourse.kcmc || rawCourse.xqj == null ||
-            rawCourse.jcs == null || rawCourse.zcd == null) {
+        // 无星期或节次的记录单独统计，教师或教室为空时仍保留课程。
+        if (rawCourse.xqj == null || String(rawCourse.xqj).trim() === '' ||
+            rawCourse.jcs == null || String(rawCourse.jcs).trim() === '') {
+            diagnostics.unplaced++;
+            continue;
+        }
+        if (rawCourse.zcd == null) {
+            diagnostics.invalid++;
             continue;
         }
 
@@ -249,11 +204,13 @@ function parseJsonData(jsonData) {
 
         // 周次有效性检查
         if (weeksArray.length === 0) {
+            diagnostics.invalid++;
             continue;
         }
 
         const sectionRange = parseSectionRange(rawCourse.jcs);
         if (!sectionRange) {
+            diagnostics.invalid++;
             console.warn(`JS: 跳过无法解析节次的课程：${rawCourse.kcmc}`);
             continue;
         }
@@ -261,7 +218,8 @@ function parseJsonData(jsonData) {
         const day = Number(rawCourse.xqj); // xqj: 星期几 (周一为1, 周日为7)
 
         // 数字有效性检查
-        if (isNaN(day) || day < 1 || day > 7) {
+        if (!Number.isInteger(day) || day < 1 || day > 7) {
+            diagnostics.invalid++;
             continue;
         }
 
@@ -698,7 +656,16 @@ async function fetchAndParseCourses(academicYear, semesterCode) {
             return null;
         }
 
-        const parsedCourses = parseJsonData(jsonData);
+        const diagnostics = { unplaced: 0, invalid: 0 };
+        const parsedCourses = parseJsonData(jsonData, diagnostics);
+        if (diagnostics.unplaced || diagnostics.invalid) {
+            const confirmed = await window.shiguangBridgePromise.showAlert(
+                '课表解析提示',
+                `未排星期或节次的记录：${diagnostics.unplaced} 条。\n无法识别的排课记录：${diagnostics.invalid} 条。\n请核对导入结果，必要时手动补录。`,
+                '继续'
+            );
+            if (!confirmed) return null;
+        }
         if (parsedCourses.length === 0) {
             window.shiguangBridge.showToast("课表数据为空或解析失败，请确认所选学年学期。");
             return null;
@@ -706,6 +673,7 @@ async function fetchAndParseCourses(academicYear, semesterCode) {
 
         return {
             courses: parsedCourses,
+            diagnostics,
             // CourseConfigJsonModel（wiki 1.3）：所有字段可选，未提供则用默认值。
             // GDOU 各节课间隔不统一，因此用 TimeSlot 节次表达时间。
             config: {
@@ -790,7 +758,7 @@ async function runImportFlow() {
         console.log("JS: 课程获取或解析失败，流程终止。");
         return;
     }
-    const { courses, config } = result;
+    const { courses, config, diagnostics } = result;
 
     const saveResult = await saveCourses(courses);
     if (!saveResult) {
@@ -812,7 +780,9 @@ async function runImportFlow() {
 
     await importPresetTimeSlots(TimeSlots);
 
-    window.shiguangBridge.showToast(`课程导入成功，共导入 ${courses.length} 门课程！`);
+    const skipped = diagnostics.unplaced + diagnostics.invalid;
+    window.shiguangBridge.showToast(`课程导入完成，共 ${courses.length} 个课程时段。` +
+        (skipped ? `有 ${skipped} 条记录未导入，请核对。` : ''));
     console.log("JS: 整个导入流程执行完毕并成功。");
     window.shiguangBridge.notifyTaskCompletion();
 }
